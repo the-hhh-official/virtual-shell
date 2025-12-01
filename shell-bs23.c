@@ -1,9 +1,3 @@
-// myshell.c - restructured virtual shell
-// Updated: pipelining via /bin/sh -c, external cmds on VFS, path-aware cd,
-// interactive line editing with arrow keys and history,
-// multi-block file allocation using a FAT chain,
-// and persistent history stored inside disk1024.img (.myshell_history).
-
 #define _GNU_SOURCE
 #include <stdio.h>
 #include <stdlib.h>
@@ -24,7 +18,7 @@
 
 #define SHELL_MAX_INPUT 1024
 #define MAX_ARGS 128
-#define DISK_SIZE (1024 * 1024 * 1024) // 64MB
+#define DISK_SIZE (1024 * 1024 * 1024)
 #define BLOCK_SIZE 4096
 
 #define COLOR_RESET "\033[0m"
@@ -34,15 +28,14 @@
 #define COLOR_YELLOW "\033[1;33m"
 #define COLOR_CYAN "\033[1;36m"
 
-#define HISTORY_FILENAME ".myshell_history" // stored in root of VFS
+#define HISTORY_FILENAME ".myshell_history"
 
-// ================= FILESYSTEM STRUCTURES =================
 typedef struct
 {
     char magic[16];
-    int total_blocks;    // total blocks (metadata + data blocks)
-    int metadata_blocks; // number of blocks used for metadata
-    int data_blocks;     // number of usable data blocks
+    int total_blocks;
+    int metadata_blocks;
+    int data_blocks;
     int used_blocks;
     int total_files;
 } Superblock;
@@ -55,7 +48,7 @@ typedef struct
     char filename[MAX_FILENAME];
     int is_directory;
     int size;
-    int first_block; // index into DATA blocks (0..data_blocks-1), -1 if no data
+    int first_block;
     int in_use;
     time_t created_time;
     time_t modified_time;
@@ -67,14 +60,13 @@ typedef struct
     int file_count;
 } DirectoryBlock;
 
-// ================= GLOBALS =================
 static unsigned char *disk_memory = NULL;
 static int disk_fd = -1;
 static Superblock *superblock = NULL;
-static int *fat_table = NULL;           // length = data_blocks
-static DirectoryBlock *root_dir = NULL; // points into disk (block 0)
+static int *fat_table = NULL;
+static DirectoryBlock *root_dir = NULL;
 static DirectoryBlock *current_dir = NULL;
-static int current_dir_block = 0; // data-block index of current dir
+static int current_dir_block = 0;
 
 char *history[200];
 int history_count = 0;
@@ -82,13 +74,11 @@ int history_count = 0;
 char path_stack[256][MAX_FILENAME];
 int path_depth = 0;
 
-// derived counts
-static int TOTAL_BLOCKS = 0; // DISK_SIZE / BLOCK_SIZE
+static int TOTAL_BLOCKS = 0;
 static int METADATA_BYTES = 0;
 static int METADATA_BLOCKS = 0;
-static int DATA_BLOCKS = 0; // usable data blocks count
+static int DATA_BLOCKS = 0;
 
-// ============== DECLARATIONS ===============
 void print_logo(void);
 void init_shell(void);
 void load_disk(void);
@@ -108,27 +98,21 @@ FileEntry *find_file(DirectoryBlock *dir, const char *filename);
 int create_file(DirectoryBlock *dir, const char *filename, int is_dir);
 int delete_file(DirectoryBlock *dir, const char *filename);
 
-// multi-block file helpers
 int write_file_from_buffer(FileEntry *fe, unsigned char *buf, int size);
 unsigned char *read_file_into_buffer(FileEntry *fe);
 
-// history persistence helpers
 void load_history_from_vfs(void);
 void append_history_line(const char *line);
 
-// cd helper
 int change_dir_path(const char *path);
 
-// export/import helpers
 int export_vfs_to_real(const char *real_root);
 int import_real_to_vfs(const char *real_root);
 
-// external execution
 int is_external_candidate(const char *cmd);
 void run_external_with_vfs(char **args, int background);
-void run_external_shell_with_vfs(char **args, int background); // for pipes etc.
+void run_external_shell_with_vfs(char **args, int background);
 
-// builtins
 void cmd_mount();
 void cmd_unmount();
 void cmd_ls();
@@ -149,16 +133,12 @@ void cmd_exit();
 void cmd_vexport(char **args);
 void cmd_vimport(char **args);
 
-// =================== MAIN ====================
 int main()
 {
     print_logo();
     init_shell();
     cmd_mount();
-
-    // Load persistent history from .myshell_history in root_dir
     load_history_from_vfs();
-
     printf("%sWelcome to MyShell (Virtual FS)! Type 'help' for commands.%s\n\n", COLOR_CYAN, COLOR_RESET);
 
     while (1)
@@ -173,9 +153,7 @@ int main()
 
         if (strlen(input) > 0)
         {
-            // Append to persistent history file in VFS
             append_history_line(input);
-            // Keep up to 200 in-memory for arrow navigation
             if (history_count < 200)
                 history[history_count++] = strdup(input);
         }
@@ -191,7 +169,6 @@ int main()
     return 0;
 }
 
-// ================= SHELL IMPLEMENTATION ================
 void print_logo()
 {
     printf("%s\n", COLOR_CYAN);
@@ -208,13 +185,11 @@ void print_logo()
 
 void init_shell()
 {
-    // compute derived sizes
-    TOTAL_BLOCKS = DISK_SIZE / BLOCK_SIZE; // e.g. 16384 for 64MB
+    TOTAL_BLOCKS = DISK_SIZE / BLOCK_SIZE;
     METADATA_BYTES = (int)(sizeof(Superblock) + TOTAL_BLOCKS * (int)sizeof(int));
-    METADATA_BLOCKS = (METADATA_BYTES + BLOCK_SIZE - 1) / BLOCK_SIZE; // may be >1
+    METADATA_BLOCKS = (METADATA_BYTES + BLOCK_SIZE - 1) / BLOCK_SIZE;
     DATA_BLOCKS = TOTAL_BLOCKS - METADATA_BLOCKS;
 
-    // ensure disk exists
     if (access("disk1024.img", F_OK) == -1)
     {
         printf("%sCreating new virtual disk...%s\n", COLOR_YELLOW, COLOR_RESET);
@@ -257,21 +232,15 @@ void load_disk()
         exit(1);
     }
 
-    // wire pointers
     superblock = (Superblock *)disk_memory;
     fat_table = (int *)(disk_memory + sizeof(Superblock));
-    // data area begins after metadata blocks
     size_t metadata_bytes = sizeof(Superblock) + TOTAL_BLOCKS * sizeof(int);
     size_t metadata_blocks_local = (metadata_bytes + BLOCK_SIZE - 1) / BLOCK_SIZE;
     unsigned char *data_area = disk_memory + metadata_blocks_local * BLOCK_SIZE;
+    root_dir = (DirectoryBlock *)data_area;
 
-    // root_dir located in first data block (index 0)
-    root_dir = (DirectoryBlock *)data_area; // block 0
-
-    // check magic
     if (strncmp(superblock->magic, "MYFS_V2", 7) != 0)
     {
-        // initialize fresh
         memset(disk_memory, 0, DISK_SIZE);
         superblock = (Superblock *)disk_memory;
         fat_table = (int *)(disk_memory + sizeof(Superblock));
@@ -284,12 +253,10 @@ void load_disk()
         superblock->total_blocks = TOTAL_BLOCKS;
         superblock->metadata_blocks = METADATA_BLOCKS;
         superblock->data_blocks = DATA_BLOCKS;
-        superblock->used_blocks = 1; // root dir block reserved
+        superblock->used_blocks = 1;
         superblock->total_files = 0;
-        // initialize fat table: 0 = free, -1 = end-of-chain
         for (int i = 0; i < DATA_BLOCKS; ++i)
             fat_table[i] = 0;
-        // mark root dir block allocated
         fat_table[0] = -1;
         root_dir->file_count = 0;
         current_dir = root_dir;
@@ -300,7 +267,6 @@ void load_disk()
     }
     else
     {
-        // load existing
         current_dir = root_dir;
         current_dir_block = 0;
         path_depth = 0;
@@ -341,13 +307,11 @@ char *get_prompt()
     return prompt;
 }
 
-// ============ LINE EDITING WITH ARROW KEYS ============
 char *read_input(const char *prompt)
 {
     struct termios orig_termios, raw;
     if (tcgetattr(STDIN_FILENO, &orig_termios) == -1)
     {
-        // fallback to fgets if termios fails
         char *buf = malloc(SHELL_MAX_INPUT);
         if (!buf)
             return NULL;
@@ -368,7 +332,6 @@ char *read_input(const char *prompt)
     raw.c_cc[VTIME] = 0;
     if (tcsetattr(STDIN_FILENO, TCSANOW, &raw) == -1)
     {
-        // fallback
         char *buf = malloc(SHELL_MAX_INPUT);
         if (!buf)
             return NULL;
@@ -386,11 +349,10 @@ char *read_input(const char *prompt)
     char buf[SHELL_MAX_INPUT];
     int len = 0;
     int cursor = 0;
-    int hist_pos = history_count; // one past last
+    int hist_pos = history_count;
 
     memset(buf, 0, sizeof(buf));
 
-    // initial print
     write(STDOUT_FILENO, prompt, strlen(prompt));
     fflush(stdout);
 
@@ -409,7 +371,7 @@ char *read_input(const char *prompt)
             write(STDOUT_FILENO, "\n", 1);
             break;
         }
-        else if (c == 4) // Ctrl-D
+        else if (c == 4)
         {
             if (len == 0)
             {
@@ -417,7 +379,7 @@ char *read_input(const char *prompt)
                 return NULL;
             }
         }
-        else if (c == 127 || c == 8) // backspace
+        else if (c == 127 || c == 8)
         {
             if (cursor > 0)
             {
@@ -426,7 +388,7 @@ char *read_input(const char *prompt)
                 len--;
             }
         }
-        else if (c == 27) // escape sequence (arrows)
+        else if (c == 27)
         {
             unsigned char seq[2];
             if (read(STDIN_FILENO, &seq[0], 1) != 1)
@@ -435,7 +397,7 @@ char *read_input(const char *prompt)
                 continue;
             if (seq[0] == '[')
             {
-                if (seq[1] == 'A') // up
+                if (seq[1] == 'A')
                 {
                     if (history_count > 0 && hist_pos > 0)
                     {
@@ -446,7 +408,7 @@ char *read_input(const char *prompt)
                         cursor = len;
                     }
                 }
-                else if (seq[1] == 'B') // down
+                else if (seq[1] == 'B')
                 {
                     if (hist_pos < history_count - 1)
                     {
@@ -464,12 +426,12 @@ char *read_input(const char *prompt)
                         buf[0] = '\0';
                     }
                 }
-                else if (seq[1] == 'C') // right
+                else if (seq[1] == 'C')
                 {
                     if (cursor < len)
                         cursor++;
                 }
-                else if (seq[1] == 'D') // left
+                else if (seq[1] == 'D')
                 {
                     if (cursor > 0)
                         cursor--;
@@ -487,11 +449,10 @@ char *read_input(const char *prompt)
             }
         }
 
-        // redraw line
         printf("\r");
         printf("%s", prompt);
         fwrite(buf, 1, len, stdout);
-        printf("\033[K"); // clear to end of line
+        printf("\033[K");
 
         int move_left = len - cursor;
         if (move_left > 0)
@@ -564,14 +525,13 @@ void free_args(char **args)
     free(args);
 }
 
-// ================= FAT + BLOCK =================
 int allocate_block()
 {
     for (int i = 0; i < DATA_BLOCKS; ++i)
     {
         if (fat_table[i] == 0)
         {
-            fat_table[i] = -1; // default end-of-chain for a new block
+            fat_table[i] = -1;
             superblock->used_blocks++;
             return i;
         }
@@ -583,17 +543,15 @@ void free_block(int block_num)
 {
     if (block_num >= 0 && block_num < DATA_BLOCKS)
     {
-        fat_table[block_num] = 0; // mark free
+        fat_table[block_num] = 0;
         if (superblock->used_blocks > 0)
             superblock->used_blocks--;
-        // zero block memory
         void *b = get_block(block_num);
         if (b)
             memset(b, 0, BLOCK_SIZE);
     }
 }
 
-// free entire FAT chain starting at start_block
 void free_chain(int start_block)
 {
     int cur = start_block;
@@ -609,20 +567,17 @@ void *get_block(int data_block_index)
 {
     if (data_block_index < 0 || data_block_index >= DATA_BLOCKS)
         return NULL;
-    // compute data area start
     size_t metadata_bytes = sizeof(Superblock) + TOTAL_BLOCKS * sizeof(int);
     size_t metadata_blocks_local = (metadata_bytes + BLOCK_SIZE - 1) / BLOCK_SIZE;
     unsigned char *data_area = disk_memory + metadata_blocks_local * BLOCK_SIZE;
     return (void *)(data_area + ((size_t)data_block_index * BLOCK_SIZE));
 }
 
-// Write a full file from a buffer, allocating as many blocks as needed
 int write_file_from_buffer(FileEntry *fe, unsigned char *buf, int size)
 {
     if (!fe)
         return -1;
 
-    // free previous data chain
     if (fe->first_block >= 0)
     {
         free_chain(fe->first_block);
@@ -650,7 +605,6 @@ int write_file_from_buffer(FileEntry *fe, unsigned char *buf, int size)
         if (blocks[i] < 0)
         {
             printf("write_file_from_buffer: no space left on device\n");
-            // rollback
             for (int j = 0; j < i; ++j)
                 free_block(blocks[j]);
             free(blocks);
@@ -658,12 +612,10 @@ int write_file_from_buffer(FileEntry *fe, unsigned char *buf, int size)
         }
     }
 
-    // link chain
     for (int i = 0; i < blocks_needed - 1; ++i)
         fat_table[blocks[i]] = blocks[i + 1];
     fat_table[blocks[blocks_needed - 1]] = -1;
 
-    // write data into blocks
     int remaining = size;
     int offset = 0;
     for (int i = 0; i < blocks_needed; ++i)
@@ -671,7 +623,8 @@ int write_file_from_buffer(FileEntry *fe, unsigned char *buf, int size)
         void *blk = get_block(blocks[i]);
         int chunk = remaining > BLOCK_SIZE ? BLOCK_SIZE : remaining;
         memset(blk, 0, BLOCK_SIZE);
-        memcpy(blk, buf + offset, chunk);
+        if (buf && chunk > 0)
+            memcpy(blk, buf + offset, chunk);
         remaining -= chunk;
         offset += chunk;
     }
@@ -683,7 +636,6 @@ int write_file_from_buffer(FileEntry *fe, unsigned char *buf, int size)
     return 0;
 }
 
-// Read full file into a heap buffer (caller must free)
 unsigned char *read_file_into_buffer(FileEntry *fe)
 {
     if (!fe || fe->size <= 0 || fe->first_block < 0)
@@ -713,7 +665,6 @@ unsigned char *read_file_into_buffer(FileEntry *fe)
     return buf;
 }
 
-// ================= FILESYSTEM HELPERS =================
 FileEntry *find_file(DirectoryBlock *dir, const char *filename)
 {
     if (!dir || !filename)
@@ -726,12 +677,6 @@ FileEntry *find_file(DirectoryBlock *dir, const char *filename)
     return NULL;
 }
 
-/*
- * create_file:
- *  - Returns 0 on success, -1 on failure.
- *  - For regular files: no data block allocated yet (first_block = -1).
- *  - For directories: allocates one block, first_block = that block, and zeroes a DirectoryBlock.
- */
 int create_file(DirectoryBlock *dir, const char *filename, int is_dir)
 {
     if (!dir || !filename)
@@ -739,7 +684,7 @@ int create_file(DirectoryBlock *dir, const char *filename, int is_dir)
     if (dir->file_count >= MAX_FILES_PER_DIR)
         return -1;
     if (find_file(dir, filename))
-        return -1; // already exists
+        return -1;
 
     FileEntry *fe = &dir->files[dir->file_count++];
     memset(fe, 0, sizeof(FileEntry));
@@ -757,7 +702,6 @@ int create_file(DirectoryBlock *dir, const char *filename, int is_dir)
         int b = allocate_block();
         if (b < 0)
         {
-            // rollback
             fe->in_use = 0;
             dir->file_count--;
             superblock->total_files--;
@@ -782,12 +726,11 @@ int delete_file(DirectoryBlock *dir, const char *filename)
         FileEntry *fe = &dir->files[i];
         if (fe->in_use && strcmp(fe->filename, filename) == 0)
         {
-            // if directory, ensure empty
             if (fe->is_directory)
             {
                 DirectoryBlock *db = (DirectoryBlock *)get_block(fe->first_block);
                 if (db && db->file_count > 0)
-                    return -1; // not empty
+                    return -1;
             }
 
             if (fe->first_block >= 0)
@@ -804,9 +747,6 @@ int delete_file(DirectoryBlock *dir, const char *filename)
     return -1;
 }
 
-// ================= HISTORY PERSISTENCE =================
-
-// Load existing history from .myshell_history in root_dir
 void load_history_from_vfs(void)
 {
     if (!root_dir)
@@ -845,7 +785,6 @@ void load_history_from_vfs(void)
     free(buf_u);
 }
 
-// Append one command line to .myshell_history in root_dir
 void append_history_line(const char *line)
 {
     if (!root_dir || !line || !*line)
@@ -854,7 +793,6 @@ void append_history_line(const char *line)
     FileEntry *fe = find_file(root_dir, HISTORY_FILENAME);
     if (!fe)
     {
-        // create history file in root
         if (create_file(root_dir, HISTORY_FILENAME, 0) < 0)
             return;
         fe = find_file(root_dir, HISTORY_FILENAME);
@@ -873,7 +811,7 @@ void append_history_line(const char *line)
     }
 
     int line_len = (int)strlen(line);
-    int new_size = old_size + line_len + 1; // + '\n'
+    int new_size = old_size + line_len + 1;
     unsigned char *buf = (unsigned char *)malloc(new_size);
     if (!buf)
     {
@@ -893,16 +831,12 @@ void append_history_line(const char *line)
         free(old);
 }
 
-// ================= VFS EXPORT / IMPORT =================
-
-// export_vfs_to_real: create a mirror of the entire VFS under real_root
 static int export_node_recursive(int data_block_idx, const char *real_path)
 {
-    // data_block_idx points to a DirectoryBlock
     DirectoryBlock *dir = (DirectoryBlock *)get_block(data_block_idx);
     if (!dir)
         return -1;
-    mkdir(real_path, 0755); // ignore error if exists
+    mkdir(real_path, 0755);
 
     for (int i = 0; i < dir->file_count; ++i)
     {
@@ -942,15 +876,11 @@ int export_vfs_to_real(const char *real_root)
 {
     if (!real_root)
         return -1;
-    // recursively export from root_dir (data block 0)
     return export_node_recursive(0, real_root);
 }
 
-// import: read all regular files/dirs from real_root and update VFS accordingly
-
 static DirectoryBlock *get_or_create_dir_by_path(const char *path)
 {
-    // path like "a/b/c" relative to root
     DirectoryBlock *dir = root_dir;
     if (!path || strlen(path) == 0)
         return dir;
@@ -963,7 +893,6 @@ static DirectoryBlock *get_or_create_dir_by_path(const char *path)
         FileEntry *fe = find_file(dir, tok);
         if (!fe)
         {
-            // create dir
             if (create_file(dir, tok, 1) < 0)
                 return NULL;
             fe = find_file(dir, tok);
@@ -1002,15 +931,12 @@ static void import_node_recursive(const char *real_path, const char *rel_path)
 
         if (S_ISDIR(st.st_mode))
         {
-            // ensure directory exists in vfs
             DirectoryBlock *parent = get_or_create_dir_by_path(rel_path);
             if (!parent)
                 continue;
-            // create dir entry if missing
             FileEntry *fe = find_file(parent, entry->d_name);
             if (!fe)
                 create_file(parent, entry->d_name, 1);
-            // recurse
             import_node_recursive(child_real, child_rel);
         }
         else if (S_ISREG(st.st_mode))
@@ -1047,7 +973,6 @@ static void import_node_recursive(const char *real_path, const char *rel_path)
                 continue;
             }
 
-            // file name is last component of child_rel
             char *name = strrchr(child_rel, '/');
             char fname[MAX_FILENAME];
             if (name)
@@ -1075,7 +1000,6 @@ static void import_node_recursive(const char *real_path, const char *rel_path)
             }
             else
             {
-                // empty file
                 write_file_from_buffer(fe, NULL, 0);
             }
         }
@@ -1092,19 +1016,13 @@ int import_real_to_vfs(const char *real_root)
     return 0;
 }
 
-// ================ EXTERNAL PROGRAM SUPPORT ==================
 int is_external_candidate(const char *cmd)
 {
     if (!cmd)
         return 0;
-    // everything not recognized as builtin will be treated as external
     return 1;
 }
 
-/*
- * Run a "simple" external command (no pipes) on an exported VFS,
- * from the current virtual directory.
- */
 void run_external_with_vfs(char **args, int background)
 {
     if (!args || !args[0])
@@ -1124,7 +1042,6 @@ void run_external_with_vfs(char **args, int background)
         return;
     }
 
-    // export entire vfs into tmpd
     if (export_vfs_to_real(tmpd) != 0)
     {
         fprintf(stderr, "myshell: export failed\n");
@@ -1146,13 +1063,11 @@ void run_external_with_vfs(char **args, int background)
 
     if (pid == 0)
     {
-        // child
         if (chdir(tmpd) != 0)
         {
             perror("chdir");
             exit(1);
         }
-        // change into current virtual directory inside the exported tree
         for (int i = 1; i <= path_depth; ++i)
         {
             if (strcmp(path_stack[i], "/") == 0)
@@ -1165,7 +1080,6 @@ void run_external_with_vfs(char **args, int background)
         }
 
         execvp(args[0], args);
-        // exec failed
         perror("execvp");
         exit(127);
     }
@@ -1173,19 +1087,13 @@ void run_external_with_vfs(char **args, int background)
     {
         int status;
         waitpid(pid, &status, 0);
-        // import changes back
         import_real_to_vfs(tmpd);
-        // cleanup
         char rmcmd[PATH_MAX];
         snprintf(rmcmd, sizeof(rmcmd), "rm -rf %s", tmpd);
         system(rmcmd);
     }
 }
 
-/*
- * Run a full shell pipeline or complex command (with '|', etc.)
- * via /bin/sh -c on an exported VFS, from current virtual dir.
- */
 void run_external_shell_with_vfs(char **args, int background)
 {
     if (!args || !args[0])
@@ -1241,7 +1149,6 @@ void run_external_shell_with_vfs(char **args, int background)
             perror("chdir");
             exit(1);
         }
-        // change into current virtual directory path
         for (int i = 1; i <= path_depth; ++i)
         {
             if (strcmp(path_stack[i], "/") == 0)
@@ -1268,7 +1175,6 @@ void run_external_shell_with_vfs(char **args, int background)
     }
 }
 
-// ================= COMMAND DISPATCHER =================
 void execute_command(char **args)
 {
     if (!args || !args[0])
@@ -1286,7 +1192,6 @@ void execute_command(char **args)
         argc--;
     }
 
-    // detect presence of a pipe
     int has_pipe = 0;
     for (int i = 0; i < argc; ++i)
     {
@@ -1299,12 +1204,10 @@ void execute_command(char **args)
 
     if (has_pipe)
     {
-        // treat the whole command line as an external shell pipeline operating on VFS
         run_external_shell_with_vfs(args, background);
         return;
     }
 
-    // Builtins (no piping)
     if (strcmp(args[0], "help") == 0)
     {
         cmd_help();
@@ -1401,7 +1304,6 @@ void execute_command(char **args)
         return;
     }
 
-    // external (simple, no pipes)
     if (is_external_candidate(args[0]))
     {
         run_external_with_vfs(args, background);
@@ -1411,7 +1313,6 @@ void execute_command(char **args)
     fprintf(stderr, "Unknown command: %s\n", args[0]);
 }
 
-// ================= BUILTIN IMPLEMENTATIONS =================
 void cmd_help()
 {
     printf("Builtins:\n");
@@ -1470,7 +1371,6 @@ void cmd_pwd()
     printf("%s\n", fullpath);
 }
 
-// ---- cd with path support: cd a/b/c, cd /x/y, cd .., cd . ----
 int change_dir_path(const char *path)
 {
     if (!path || strlen(path) == 0 || strcmp(path, "/") == 0)
@@ -1482,11 +1382,9 @@ int change_dir_path(const char *path)
         return 0;
     }
 
-    // Build absolute path components from root
     char comps[256][MAX_FILENAME];
     int comp_count = 0;
 
-    // start from current dir, unless absolute path
     if (path[0] != '/')
     {
         for (int i = 1; i <= path_depth; ++i)
@@ -1506,7 +1404,6 @@ int change_dir_path(const char *path)
     {
         if (strcmp(token, ".") == 0 || strcmp(token, "") == 0)
         {
-            // ignore
         }
         else if (strcmp(token, "..") == 0)
         {
@@ -1529,7 +1426,6 @@ int change_dir_path(const char *path)
         token = strtok(NULL, "/");
     }
 
-    // walk from root using comps
     DirectoryBlock *dir = root_dir;
     int block = 0;
     for (int i = 0; i < comp_count; ++i)
@@ -1543,7 +1439,6 @@ int change_dir_path(const char *path)
             return -1;
     }
 
-    // commit changes
     current_dir = dir;
     current_dir_block = (comp_count == 0) ? 0 : block;
     path_depth = comp_count;
@@ -1938,5 +1833,3 @@ void cmd_exit()
     printf("Exiting and saved disk1024.img\n");
     exit(0);
 }
-
-// EOF
